@@ -21,7 +21,9 @@ Or skip the paste and tell the agent the port: "Blender Bridge is on port 9797" 
 
 Open each file in a separate Blender process and enable its bridge to work with multiple files simultaneously. Each bridge binds its own available port, starting at the preferred port and skipping occupied ports. Ctrl-click copies the actual port, current file, and timeout; the bridge must be active. Loading another file in an active process moves the bridge to a new port, so an agent working on the old file cannot edit the new one by mistake: copy fresh instructions or give the agent the new port afterward. Saving or renaming the current file keeps its port.
 
-**Ctrl+Alt+Click** the icon to activate Bridge if needed and open a terminal in the current file's folder (or `~/Documents/blender-bridge-sessions` if the file is unsaved), ready to launch your agent. Bridge stays active if it is already running. macOS uses Ghostty when installed, otherwise Terminal; Windows opens PowerShell; Linux tries Ghostty, then common terminal emulators.
+**Ctrl+Alt+Click** the icon to activate Bridge if needed and open a terminal in the current file's folder (or `~/Documents/blender-bridge-sessions` if the file is unsaved), ready to launch your agent. Bridge stays active if it is already running.
+
+On macOS the terminal is Rex when installed, then Ghostty, then Terminal; the **Terminal** setting picks which one comes first. In Rex, the terminal is a tab named after the file, in a session named `Blender Bridge`: the first click creates the session, other files add their own tabs to it, and clicking again for a file that already has a tab returns to that tab. The first time, macOS asks whether Blender may control Rex; that permission is what lets Rex switch to the session. Windows opens PowerShell; Linux tries Ghostty, then common terminal emulators.
 
 The agent instructions tell your coding agent everything it needs to know about the HTTP protocol, safety rules, and Blender-specific gotchas.
 
@@ -110,6 +112,7 @@ In **Edit > Preferences > Add-ons > Blender Bridge**:
 | Port | `9797` | Preferred starting port; skips occupied ports (restart to apply) |
 | Undo Step per Request | on | Adds an undo step after each request that changes the scene. Turn it off if undo steps are slow in a very heavy file |
 | Timeout | `60s` | How long a reply waits. Slower requests keep running and can be collected with `GET <url>/result/<id>` |
+| Terminal | Rex | The terminal that Ctrl+Alt+Click opens: Rex, Ghostty, or the system's own. When it is not installed, the others are tried in that order |
 
 ## Limitations
 

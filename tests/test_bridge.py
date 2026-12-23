@@ -209,6 +209,80 @@ try:
     status, reply = ask(first, 'bpy.ops.wm.read_homefile(use_empty=True)')
     assert status == 200 and reply['url'] == first._url() and 'undo' not in reply
 
+    # Ctrl+Alt+Click opens the preferred terminal, or else the next one that is installed.
+    opened = []
+    installed = set()
+
+    def fake_open(app, path):
+        if app not in installed:
+            raise FileNotFoundError(f'{app} is not installed')
+        opened.append(app)
+
+    def fake_rex(path, tab):
+        fake_open('Rex', path)
+
+    def terminal(prefer, *apps):
+        installed.clear()
+        installed.update(apps)
+        opened.clear()
+        return first._open_terminal(prefer)[0], list(opened)
+
+    with patch.object(first.sys, 'platform', 'darwin'), patch.object(first, '_terminal_dir', lambda: '/tmp'), \
+            patch.object(first, '_open_mac_app', fake_open), patch.object(first, '_open_rex', fake_rex):
+        assert terminal('REX', 'Rex', 'Ghostty', 'Terminal') == ('Rex', ['Rex'])
+        assert terminal('REX', 'Ghostty', 'Terminal') == ('Ghostty', ['Ghostty'])
+        assert terminal('REX', 'Terminal') == ('Terminal', ['Terminal'])
+        assert terminal('GHOSTTY', 'Rex', 'Ghostty', 'Terminal') == ('Ghostty', ['Ghostty'])
+        assert terminal('GHOSTTY', 'Rex', 'Terminal') == ('Rex', ['Rex'])
+        assert terminal('SYSTEM', 'Rex', 'Ghostty', 'Terminal') == ('Terminal', ['Terminal'])
+        try:
+            terminal('REX')
+        except OSError as exc:
+            assert 'Terminal is not installed' in str(exc)
+        else:
+            raise AssertionError('Expected an error with no terminal installed')
+
+    # Rex: one session named Blender Bridge, one tab per file, and a second click returns to the file's tab.
+    rex_state = {'sessions': [], 'windows': []}
+    rex_calls = []
+
+    def fake_cli(cli, *args):
+        rex_calls.append(args)
+        if args[0] == 'ls':
+            return {'sessions': rex_state['sessions']}
+        if args[0] == 'new':
+            rex_state['sessions'].append({'session_id': 'session:1', 'label': args[1]})
+            rex_state['windows'].append({'window_id': 'window:1', 'label': args[3]})
+            return {'session_id': 'session:1'}
+        if args[:2] == ('window', 'ls'):
+            return {'windows': rex_state['windows']}
+        if args[:2] == ('window', 'new'):
+            rex_state['windows'].append({'window_id': f"window:{len(rex_state['windows']) + 1}", 'label': args[2]})
+            return {'window_id': rex_state['windows'][-1]['window_id']}
+        return ''
+
+    shown = []
+    with patch.object(first, '_rex', fake_cli), patch.object(first, '_mac_app', lambda name: True), \
+            patch.object(first.shutil, 'which', lambda name: sys.executable), \
+            patch.object(first.subprocess, 'run', lambda *a, **kw: None), \
+            patch.object(first, '_in_background', lambda command, timeout: shown.append(command[-1])):
+        rex_state['sessions'].append({'session_id': 'session:0', 'label': 'someone-elses'})
+        first._open_rex('/work/a', 'chair')
+        assert rex_calls[-1] == ('new', 'Blender Bridge', '--window', 'chair', '-c', '/work/a', '--json')
+        first._open_rex('/work/b', 'table')
+        assert rex_calls[-1] == ('window', 'new', 'table', '-s', 'session:1', '-c', '/work/b', '--json')
+        first._open_rex('/work/a', 'chair')
+        assert rex_calls[-1] == ('focus', '-s', 'session:1', 'window:1')
+        assert [w['label'] for w in rex_state['windows']] == ['chair', 'table']
+        assert shown == ['session:1'] * 3
+    with patch.object(first, '_mac_app', lambda name: False):
+        try:
+            first._open_rex('/work/a', 'chair')
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError('Expected Rex to count as missing without its app')
+
     pending = first._Job('raise AssertionError("must not run")')
     first.request_queue.put(pending)
     first._stop_server()
@@ -225,7 +299,7 @@ try:
             raise AssertionError('Expected permission error')
     assert first._server is None and not first._active
     print('PASS: ports, text/JSON/streaming replies, web-page refusal, self-description, errors, exit guard, undo steps, helpers, status, '
-          'late results, clipboard, UI, file rotation, cleanup, bind errors')
+          'late results, clipboard, UI, file rotation, terminal choice, cleanup, bind errors')
 finally:
     first.unregister()
     second._stop_server()

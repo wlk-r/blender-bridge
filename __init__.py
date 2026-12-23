@@ -588,6 +588,23 @@ def _load_post(_filepath):
 
 # --- Terminal ---
 
+TERMINALS = {'REX': "Rex", 'GHOSTTY': "Ghostty", 'SYSTEM': "Terminal"}  # Tried in this order after the preferred one.
+REX_SESSION = "Blender Bridge"
+# Blender started from the Dock does not get the shell's PATH, so also look where Rex keeps its command-line tool.
+REX_CLI = "~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+REX_SHOW = """on run argv
+    tell application "Rex"
+        repeat 20 times
+            try
+                show (first session whose id ends with (item 1 of argv))
+                exit repeat
+            end try
+            delay 0.25
+        end repeat
+    end tell
+end run"""
+
+
 def _terminal_dir():
     if bpy.data.filepath:
         return os.path.dirname(bpy.data.filepath)
@@ -596,23 +613,91 @@ def _terminal_dir():
     return path
 
 
-def _open_terminal():
+def _tab_name():
+    return os.path.splitext(os.path.basename(bpy.data.filepath))[0] or "Untitled"
+
+
+def _mac_app(name):
+    return subprocess.run(["open", "-Ra", name], capture_output=True).returncode == 0
+
+
+def _open_mac_app(name, path):
+    if not _mac_app(name):
+        raise FileNotFoundError(f"{name} is not installed")
+    # Ghostty and Terminal open a new window at a folder passed as a document.
+    subprocess.run(["open", "-a", name, path], check=True)
+
+
+def _rex(cli, *args):
+    """Run one Rex command and return its reply, which is JSON when the command asks for it."""
+    done = subprocess.run([cli, "--timeout", "5s", *args], capture_output=True, text=True, timeout=15, check=True)
+    return json.loads(done.stdout) if "--json" in args else done.stdout
+
+
+def _in_background(command, timeout):
+    """Run a command that may wait for the user, without holding up Blender."""
+    def run():
+        try:
+            subprocess.run(command, capture_output=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _open_rex(path, tab):
+    """Show the file's tab in Rex's Blender Bridge session, creating the session or the tab when missing."""
+    cli = shutil.which("rex") or os.path.expanduser(REX_CLI)
+    if not os.path.isfile(cli) or not _mac_app("Rex"):
+        raise FileNotFoundError("Rex is not installed")
+    sessions = _rex(cli, "ls", "--json")["sessions"]
+    session = next((s["session_id"] for s in sessions if s.get("label") == REX_SESSION), None)
+    if session is None:
+        session = _rex(cli, "new", REX_SESSION, "--window", tab, "-c", path, "--json")["session_id"]
+    else:
+        windows = _rex(cli, "window", "ls", "-s", session, "--json")["windows"]
+        window = next((w["window_id"] for w in windows if w.get("label") == tab), None)
+        if window is None:
+            _rex(cli, "window", "new", tab, "-s", session, "-c", path, "--json")
+        else:
+            _rex(cli, "focus", "-s", session, window)
+    # The tab exists from here on, so nothing below may fail and open a second terminal.
+    subprocess.run(["open", "-a", "Rex"], capture_output=True)
+    # The CLI changes the session but not what the app shows. The first time, macOS asks whether Blender may
+    # control Rex, hence the background run; the retries wait for the app to learn of a new session.
+    _in_background(["osascript", "-e", REX_SHOW, session], timeout=120)
+
+
+def _open_terminal(prefer='REX'):
+    """Open a terminal in the project folder: the preferred one, or else the next one that is installed.
+
+    Returns the terminal's name and the folder.
+    """
     path = _terminal_dir()
+    order = [prefer, *(name for name in TERMINALS if name != prefer)]
     if sys.platform == "darwin":
-        # Both apps open a new window at a folder passed as a document.
-        has_ghostty = subprocess.run(["open", "-Ra", "Ghostty"], capture_output=True).returncode == 0
-        subprocess.run(["open", "-a", "Ghostty" if has_ghostty else "Terminal", path], check=True)
-    elif sys.platform == "win32":
+        openers = {
+            'REX': lambda: _open_rex(path, _tab_name()),
+            'GHOSTTY': lambda: _open_mac_app("Ghostty", path),
+            'SYSTEM': lambda: _open_mac_app("Terminal", path),
+        }
+        for name in order:
+            try:
+                openers[name]()
+            except (OSError, subprocess.SubprocessError, ValueError, LookupError) as exc:
+                error = exc
+            else:
+                return TERMINALS[name], path
+        raise OSError(str(error))
+    if sys.platform == "win32":
         subprocess.Popen(["powershell.exe", "-NoExit"], cwd=path,
                          creationflags=subprocess.CREATE_NEW_CONSOLE)
-    else:
-        for term in ("ghostty", "x-terminal-emulator", "gnome-terminal", "konsole", "xterm"):
-            if shutil.which(term):
-                subprocess.Popen([term], cwd=path)
-                break
-        else:
-            raise OSError("No terminal emulator found")
-    return path
+        return "PowerShell", path
+    commands = {'REX': (), 'GHOSTTY': ("ghostty",), 'SYSTEM': ("x-terminal-emulator", "gnome-terminal", "konsole", "xterm")}
+    for term in (term for name in order for term in commands[name]):
+        if shutil.which(term):
+            subprocess.Popen([term], cwd=path)
+            return term, path
+    raise OSError("No terminal emulator found")
 
 
 # --- Operators ---
@@ -632,11 +717,11 @@ class BRIDGE_OT_toggle(bpy.types.Operator):
                 if result == {'CANCELLED'}:
                     return result
             try:
-                path = _open_terminal()
+                terminal, path = _open_terminal(getattr(_get_prefs(), "terminal", 'REX'))
             except (OSError, subprocess.SubprocessError) as exc:
                 self.report({'ERROR'}, f"Could not open terminal: {exc}")
                 return {'CANCELLED'}
-            self.report({'INFO'}, f"Opened terminal in {path}")
+            self.report({'INFO'}, f"Opened {terminal} in {path}")
             return {'FINISHED'}
         if event.ctrl:
             result = BRIDGE_OT_copy_instructions._copy(context)
@@ -718,6 +803,20 @@ class BridgePreferences(bpy.types.AddonPreferences):
         description="After a request that changes the scene, add an undo step so that Ctrl+Z reverts that request",
     )
 
+    terminal: bpy.props.EnumProperty(
+        name="Terminal",
+        items=[
+            ('REX', "Rex", "A tab named after the file, in a Rex session named Blender Bridge (macOS)"),
+            ('GHOSTTY', "Ghostty", "A new Ghostty window"),
+            ('SYSTEM', "System", "The system's own terminal"),
+        ],
+        default='REX',
+        description=(
+            "Terminal that Ctrl+Alt+Click on the bridge button opens. "
+            "When it is not installed, the others are tried in the order listed"
+        ),
+    )
+
     def draw(self, context):
         layout = self.layout
         row = layout.row()
@@ -726,6 +825,7 @@ class BridgePreferences(bpy.types.AddonPreferences):
         if _active:
             row.label(text="(restart bridge to apply port changes)")
         layout.prop(self, "undo")
+        layout.row().prop(self, "terminal", expand=True)
         layout.operator("bridge.copy_instructions", icon='COPYDOWN')
 
 
